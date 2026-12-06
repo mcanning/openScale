@@ -39,6 +39,8 @@ import com.health.openscale.core.facade.SettingsFacade
 import com.health.openscale.core.facade.UserFacade
 import com.health.openscale.core.utils.ConverterUtils
 import com.health.openscale.core.utils.LogManager
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -251,13 +253,14 @@ abstract class ModernScaleAdapter(
     protected val settingsFacade: SettingsFacade,
     protected val measurementFacade: MeasurementFacade,
     protected val userFacade: UserFacade,
-    protected val handler: ScaleDeviceHandler
+    protected val handler: ScaleDeviceHandler,
+    dispatcher: CoroutineDispatcher = Dispatchers.Default
 ) : ScaleCommunicator, AutoCloseable {
 
     protected val TAG = this::class.simpleName ?: "ModernScaleAdapter"
 
     // ---- coroutine & lifecycle -----------------------------------------------------------------
-    protected val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+    protected val scope = CoroutineScope(dispatcher + SupervisorJob())
     protected val mainHandler = Handler(Looper.getMainLooper())
 
     // ---- session targeting ---------------------------------------------------------------------
@@ -283,14 +286,14 @@ abstract class ModernScaleAdapter(
         // Keep a *live* non-blocking snapshot of the current user.
         scope.launch {
             userFacade.observeSelectedUser().collect { u ->
-                selectedUserSnapshot = u?.let(::mapUser)
+                selectedUserSnapshot = u?.let { mapUser(it) }
             }
         }
         // Keep a *fresh enough* snapshot of users & their latest measurement.
         scope.launch {
             userFacade.observeAllUsers()
                 .flatMapLatest { users ->
-                    usersSnapshot = users.map(::mapUser)
+                    usersSnapshot = users.map { mapUser(it) }
                     if (users.isEmpty()) {
                         flowOf(emptyMap())
                     } else {
@@ -324,7 +327,7 @@ abstract class ModernScaleAdapter(
                 selectedUserSnapshot
                     ?: withTimeoutOrNull(750.milliseconds) {
                         userFacade.observeSelectedUser().first()
-                    }?.let(::mapUser)
+                    }?.let { mapUser(it) }
                         ?.also { selectedUserSnapshot = selectedUserSnapshot ?: it }
 
             if (user == null) {
@@ -453,7 +456,7 @@ abstract class ModernScaleAdapter(
 
     // ---- mapping helpers (core -> legacy DTOs used by handlers) --------------------------------
 
-    protected fun mapUser(u: User): ScaleUser =
+    private suspend fun mapUser(u: User): ScaleUser =
         ScaleUser().apply {
             runCatching { id = u.id }
             runCatching { userName = u.name }
@@ -464,50 +467,47 @@ abstract class ModernScaleAdapter(
             runCatching { gender = u.gender }
             runCatching { activityLevel = u.activityLevel }
 
-            runCatching {
-                runBlocking(scope.coroutineContext) {
-                    val userGoals = userFacade.getAllGoalsForUser(u.id).first()
+            // Both user collectors run on Dispatchers.Default. Blocking those workers
+            // here can starve the Room flows that have to resume on the same dispatcher.
+            try {
+                val userGoals = userFacade.getAllGoalsForUser(u.id).first()
 
-                    // Resolve the weight type row first: goals reference the row id, and
-                    // the pre-16 code compared it against the enum's ordinal, which only
-                    // worked because WEIGHT happened to be seeded as row 1.
-                    val weightRow = measurementFacade.getAllMeasurementTypes().first()
-                        .find { it.key == MeasurementType.WEIGHT }
-                    val goalWeightGoal = weightRow?.let { row ->
-                        userGoals.find { it.measurementTypeId == row.id }
-                    }
-                    if (goalWeightGoal != null && weightRow != null) {
-                        goalWeight = ConverterUtils.convertFloatValueUnit(
-                            value = goalWeightGoal.goalValue,
-                            fromUnit = weightRow.unit,
-                            toUnit = UnitType.KG
-                        )
-                    }
-
-                    val allMeasurements = measurementFacade.getMeasurementsForUser(u.id).first()
-
-                    val oldestWeightMeasurementValue = allMeasurements
-                        .sortedBy { it.measurement.timestamp }
-                        .firstNotNullOfOrNull { measurementWithValues ->
-                            measurementWithValues.values.find { it.type.key == MeasurementType.WEIGHT }
-                        }
-
-                    if (oldestWeightMeasurementValue != null) {
-                        initialWeight = ConverterUtils.convertFloatValueUnit(
-                            value = oldestWeightMeasurementValue.value.floatValue ?: 0f,
-                            fromUnit = oldestWeightMeasurementValue.type.unit,
-                            toUnit = UnitType.KG
-                        )
-                    }
-
-                    val allTypes = measurementFacade.getAllMeasurementTypes().first()
-
-                    val weightType = allTypes.find { it.key == MeasurementType.WEIGHT }
-                    if (weightType != null) {
-                        scaleUnit = weightType.unit.toWeightUnit()
-                    }
+                // Resolve the weight type row first: goals reference the row id, and
+                // the pre-16 code compared it against the enum's ordinal, which only
+                // worked because WEIGHT happened to be seeded as row 1.
+                val weightRow = measurementFacade.getAllMeasurementTypes().first()
+                    .find { it.key == MeasurementType.WEIGHT }
+                val goalWeightGoal = weightRow?.let { row ->
+                    userGoals.find { it.measurementTypeId == row.id }
                 }
-            }.onFailure { t ->
+                if (goalWeightGoal != null && weightRow != null) {
+                    goalWeight = ConverterUtils.convertFloatValueUnit(
+                        value = goalWeightGoal.goalValue,
+                        fromUnit = weightRow.unit,
+                        toUnit = UnitType.KG
+                    )
+                }
+
+                val allMeasurements = measurementFacade.getMeasurementsForUser(u.id).first()
+
+                val oldestWeightMeasurementValue = allMeasurements
+                    .sortedBy { it.measurement.timestamp }
+                    .firstNotNullOfOrNull { measurementWithValues ->
+                        measurementWithValues.values.find { it.type.key == MeasurementType.WEIGHT }
+                    }
+
+                if (oldestWeightMeasurementValue != null) {
+                    initialWeight = ConverterUtils.convertFloatValueUnit(
+                        value = oldestWeightMeasurementValue.value.floatValue ?: 0f,
+                        fromUnit = oldestWeightMeasurementValue.type.unit,
+                        toUnit = UnitType.KG
+                    )
+                }
+
+                weightRow?.let { scaleUnit = it.unit.toWeightUnit() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Exception) {
                 LogManager.w(TAG, "Mapping user ${u.id} failed, continuing with defaults for goal/initial weight and unit", t)
             }
         }
